@@ -1,8 +1,12 @@
+import re
 import unicodedata
+from difflib import get_close_matches
 from datetime import date
 from pathlib import Path
 
 import pandas as pd
+
+from interprete import BEDROCK_CLIENT, MODELO, interpretar
 
 RUTA = Path(__file__).resolve().parent / "data"
 
@@ -36,7 +40,7 @@ SIAP_EDO = siap.groupby("cultivo").agg(rend=("rend_efectivo", "mean"), precio=("
 SINONIMOS = {
     "tomate_verde": ["tomate verde", "tomatillo", "tomate de cascara"],
     "jitomate": ["jitomate", "tomate rojo", "tomate"],
-    "maiz": ["maiz", "elote"],
+    "maiz": ["maiz", "elote", "mais", "mahiz", "milpa"],
     "sorgo": ["sorgo"],
     "frijol": ["frijol"],
     "cacahuate": ["cacahuate", "mani"],
@@ -64,10 +68,18 @@ def veredicto(p):
 
 
 # ---------- 3. Evaluar un cultivo en un municipio ----------
+def probabilidad(historial, mm):
+    """Regla de Laplace: (años que cumplen + 1) / (años + 2). Nunca da 0% ni 100%."""
+    anios = historial["anio"].nunique()
+    fraccion = float((historial["p_jjas"] >= mm).mean())
+    p = (fraccion * anios + 1) / (anios + 2)
+    return min(max(p, 0.01), 0.99)
+
+
 def evaluar_cultivo(cultivo, historial, cvegeo):
     r = REQ.loc[cultivo]
-    p_min = float((historial["p_jjas"] >= r["agua_min_mm"]).mean())
-    p_rec = float((historial["p_jjas"] >= r["agua_recomendada_mm"]).mean())
+    p_min = probabilidad(historial, r["agua_min_mm"])
+    p_rec = probabilidad(historial, r["agua_recomendada_mm"])
 
     nombre_siap = r["cultivo_siap"]
     if (cvegeo, nombre_siap) in SIAP_MUN.index:
@@ -140,6 +152,7 @@ def consultar(municipio, cultivo, fase_nino=None, hoy=None, simular=None):
         "inicio_lluvias_tipico": doy_a_fecha(q50, temporada),
         "inicio_lluvias_rango": rango_tipico,
         "_q10_q90": (float(q10), float(q90)),
+        "_historial": historial,
         "cultivo_pedido": principal,
         "alternativas": otros[:4],
     }
@@ -168,7 +181,7 @@ FASE_TEXTO = {"nino": "con El Niño pronosticado", "nina": "con La Niña pronost
 
 
 def describir(c):
-    texto = f"{NOMBRES[c['cultivo']]}: le alcanza el agua el {c['prob_agua_recomendada']:.0%} de los años"
+    texto = f"{NOMBRES[c['cultivo']]}: {c['prob_agua_recomendada']:.0%} de probabilidad de que le alcance el agua"
     if c["rendimiento_t_ha"]:
         donde = "en tu municipio" if c["se_siembra_en_municipio"] else "promedio en Morelos"
         texto += f"; rinde ~{c['rendimiento_t_ha']} t/ha"
@@ -191,13 +204,13 @@ def responder(r):
     texto += (
         f"Temporal {r['temporada']} en {r['municipio']} ({FASE_TEXTO[r['fase_nino']]}).\n\n"
         f"Para un buen rendimiento, el {NOMBRES[c['cultivo']]} necesita unos {c['agua_recomendada_mm']} mm "
-        f"de lluvia en el temporal. En los registros de {r['periodo_historial']} ({r['anios_historial']} temporadas) "
-        f"eso se cumplió el {c['prob_agua_recomendada']:.0%} de los años. "
+        f"de lluvia en el temporal. Según los registros de {r['periodo_historial']} ({r['anios_historial']} temporadas), "
+        f"la probabilidad estimada de que se junte esa lluvia es de {c['prob_agua_recomendada']:.0%}. "
         f"Lo típico ahí son {r['lluvia_tipica_mm']} mm.\n\n"
         f"Veredicto para {NOMBRES[c['cultivo']]}: {c['veredicto'].upper()}."
     )
     if c["veredicto"] != "conviene":
-        texto += f" (Con el mínimo de agua sobrevive el {c['prob_agua_minima']:.0%} de los años, pero con menor rendimiento.)"
+        texto += f" (La probabilidad de juntar el mínimo de agua es de {c['prob_agua_minima']:.0%}, con menor rendimiento.)"
 
     mejores = [a for a in r["alternativas"] if a["prob_agua_recomendada"] > c["prob_agua_recomendada"]]
     if c["veredicto"] == "conviene":
@@ -230,6 +243,7 @@ def responder(r):
             texto += f"Inicio real de lluvias: {x['inicio_lluvias_real']} ({dentro} del rango que se le dio).\n"
         texto += (f"Al {c_nombre} {'SÍ' if suficiente else 'NO'} le alcanzó el agua para buen rendimiento. "
                   f"La recomendación fue: {c['veredicto'].upper()}.")
+    texto += "\n\nLos porcentajes se estiman con lluvias pasadas; no garantizan lo que pasará este año."
     texto += f"\n\nEstaciones CONAGUA usadas: {', '.join(r['estaciones'])}."
     return texto
 
@@ -242,24 +256,197 @@ def detectar_cultivo(m):
     return None
 
 
-def chat(mensaje, fase_nino=None, simular=None):
+def parecido(mensaje, opciones, minimo):
+    """Busca en el mensaje algo escrito casi igual a alguna de las opciones."""
+    palabras = re.findall(r"[A-Z]+", mensaje)
+    for largo in (4, 3, 2, 1):  # nombres de varias palabras primero
+        for i in range(len(palabras) - largo + 1):
+            trozo = " ".join(palabras[i:i + largo])
+            if len(trozo) < 4:
+                continue
+            igual = get_close_matches(trozo, opciones, n=1, cutoff=minimo)
+            if igual:
+                return igual[0]
+    return None
+
+
+def chat_local(mensaje, fase_nino=None, simular=None):
+    """Respaldo sin Bedrock: tolera faltas de ortografía."""
     m = normalizar(mensaje)
-    municipio = next((mu for mu in MUNICIPIOS if mu in m), None)
+    municipio = next((mu for mu in MUNICIPIOS if mu in m), None) or parecido(m, MUNICIPIOS, 0.8)
+    if not municipio and re.search(r"\bCUERNA\b", m):
+        municipio = "CUERNAVACA" if "CUERNAVACA" in MUNICIPIOS else None
     if not municipio:
         return "¿De qué municipio de Morelos eres?"
 
     cultivo = detectar_cultivo(m)
-    if cultivo:
-        return responder(consultar(municipio.title(), cultivo, fase_nino=fase_nino, simular=simular))
+    if not cultivo:
+        nombres = {normalizar(p): c for c, lista in SINONIMOS.items() for p in lista}
+        hallado = parecido(m, list(nombres), 0.75)
+        cultivo = nombres.get(hallado)
+    if cultivo not in REQ.index:
+        cultivo = None
+    return analizar(municipio.title(), cultivo, fase_nino, simular)
 
-    # Cultivo desconocido: recomendar lo que sí conviene en su municipio
-    base = consultar(municipio.title(), "maiz", fase_nino=fase_nino, simular=simular)
+
+# ---------- Suelo predominante (INEGI, edafología 1:250,000 Serie II) ----------
+RUTA_SUELO = RUTA / "suelo_morelos.csv"
+SUELOS = pd.read_csv(RUTA_SUELO, dtype={"cvegeo": str}, encoding="utf-8-sig") if RUTA_SUELO.exists() else None
+
+NOTA_TEXTURA = {
+    "GRUESA": "es arenoso: drena rápido y guarda poca agua, así que las sequías cortas pegan más",
+    "MEDIA": "es de textura media: en general equilibra bien agua y aire",
+    "FINA": "es arcilloso: guarda bien el agua, pero puede encharcarse",
+}
+AVISO_CULTIVO = {
+    ("cacahuate", "FINA"): "Al cacahuate le cuesta en suelo arcilloso y se pierden vainas al cosechar.",
+    ("jitomate", "FINA"): "Cuiden el drenaje, el jitomate no aguanta encharcamientos.",
+    ("frijol", "FINA"): "Cuiden el drenaje, el frijol no aguanta encharcamientos.",
+}
+AVISO_SUELO = {
+    "LEPTOSOL": "Suele ser delgado o pedregoso; revisen la profundidad antes de sembrar.",
+    "DURISOL": "Puede tener una capa endurecida que frena las raíces.",
+    "CALCISOL": "Suele tener mucha cal; conviene un análisis de suelo.",
+}
+
+
+def nota_suelo(municipio, cultivo=None):
+    """Texto sobre el suelo predominante. No cambia el veredicto, que es por lluvia."""
+    if SUELOS is None:
+        return ""
+    est = df[df["mun_norm"] == normalizar(municipio)]
+    if est.empty:
+        return ""
+    filas = SUELOS[SUELOS["cvegeo"] == est["cvegeo"].iloc[0]]
+    if filas.empty:
+        return ""
+    s = filas.sort_values("porcentaje", ascending=False).iloc[0]
+    texto = (f"\n\nSuelo predominante: {s['suelo'].title()} ({s['porcentaje']:.0f}% del área mapeada). "
+             f"Ahí {NOTA_TEXTURA.get(s['textura'], 'no hay dato de textura')}.")
+    for aviso in (AVISO_SUELO.get(s["suelo"]), AVISO_CULTIVO.get((cultivo, s["textura"]))):
+        if aviso:
+            texto += " " + aviso
+    return texto + " Es un dato del municipio, no de tu parcela (INEGI 1:250,000)."
+
+
+# ---------- Calendario de siembra ----------
+CICLO_DIAS = {"maiz": 120, "frijol": 90, "sorgo": 120,
+              "jitomate": 120, "tomate_verde": 110, "cacahuate": 120}  # orientativos, ajústalos
+
+# (columna, día del año en que empieza el mes, día en que termina)
+DIAS_MES = [("p_jun", 152, 181), ("p_jul", 182, 212), ("p_ago", 213, 243), ("p_sep", 244, 273)]
+
+# Meses (1-12) en que el precio suele estar alto, por cultivo.
+# LLÉNALO con datos del SIAP; si un cultivo no está aquí, no se dice nada de temporada alta.
+# Ejemplo: "frijol": [10, 11, 12]
+MESES_PRECIO_ALTO = {
+}
+
+
+def prob_ciclo(historial, mm, ini, dias):
+    """Probabilidad de juntar mm de lluvia entre el día ini y ini+dias."""
+    fin = ini + dias - 1
+    lluvia = sum(historial[col] * max(0, min(fin, b) - max(ini, a) + 1) / (b - a + 1)
+                 for col, a, b in DIAS_MES)
+    anios = historial["anio"].nunique()
+    p = (float((lluvia >= mm).mean()) * anios + 1) / (anios + 2)
+    return min(max(p, 0.01), 0.99)
+
+
+def nota_calendario(historial, cultivo, temporada):
+    if cultivo not in CICLO_DIAS or cultivo not in REQ.index:
+        return ""
+    mm = REQ.loc[cultivo, "agua_recomendada_mm"]
+    dias = CICLO_DIAS[cultivo]
+    cands = [(doy, prob_ciclo(historial, mm, doy, dias)) for doy in range(152, 213, 7)]  # 1 jun - 31 jul
+    mejor = max(p for _, p in cands)
+    buenas = [d for d, p in cands if p >= mejor - 0.05]
+    desde, hasta = min(buenas), max(buenas)
+
+    texto = (f"\n\nCalendario para {NOMBRES[cultivo]}: lo mejor es sembrar entre el "
+             f"{doy_a_fecha(desde, temporada)} y el {doy_a_fecha(hasta, temporada)} "
+             f"(en esa ventana, {mejor:.0%} de los años juntó el agua durante el ciclo de ~{dias} días).")
+
+    altos = MESES_PRECIO_ALTO.get(cultivo)
+    if altos:
+        mes_cosecha = (pd.Timestamp(temporada, 1, 1) + pd.Timedelta(days=hasta + dias - 1)).month
+        nombres = ", ".join(MESES[m - 1] for m in altos)
+        if mes_cosecha in altos:
+            texto += f" Cosecharías en {MESES[mes_cosecha - 1]}, cuando el precio suele estar alto ({nombres})."
+        else:
+            texto += (f" Ojo: el precio suele estar más alto en {nombres}, "
+                      f"pero con esa siembra cosecharías en {MESES[mes_cosecha - 1]}.")
+    return texto
+
+def analizar(municipio, cultivo, fase_nino=None, simular=None):
+    if cultivo:
+        r = consultar(municipio, cultivo, fase_nino=fase_nino, simular=simular)
+        if "error" in r:
+            return r["error"]
+        return (responder(r) + nota_suelo(municipio, cultivo)
+                + nota_calendario(r["_historial"], cultivo, simular or temporada_objetivo()))
+
+    # Sin cultivo o sin datos de él: recomendar lo que sí conviene en su municipio
+    base = consultar(municipio, "maiz", fase_nino=fase_nino, simular=simular)
+    if "error" in base:
+        return base["error"]
     todos = [base["cultivo_pedido"]] + base["alternativas"]
     rango = {"conviene": 2, "riesgoso": 1, "no conviene": 0}
     todos = sorted(todos, key=lambda o: (rango[o["veredicto"]], o["se_siembra_en_municipio"],
                                          o["prob_agua_recomendada"]), reverse=True)
     return (
-        f"Todavía no tengo datos de ese cultivo. Para el temporal {base['temporada']} en {municipio.title()} "
-        f"({FASE_TEXTO[base['fase_nino']]}), estos son los que mejor aguantan "
+        f"No identifiqué un cultivo del que tenga datos. Para el temporal {base['temporada']} en {municipio} "
+        f"({FASE_TEXTO[base['fase_nino']]}), esta es la comparación "
         f"(registros {base['periodo_historial']}):\n\n" + "\n".join(f"  • {describir(o)}" for o in todos)
+        + nota_suelo(municipio)
     )
+
+
+def redactar(pregunta, analisis):
+    """Bedrock resume en palabras sencillas; los números salen del análisis."""
+    respuesta = BEDROCK_CLIENT.converse(
+        modelId=MODELO,
+        system=[{"text": "Eres AgroCopilot, asistente agrícola de Morelos. Contesta la pregunta "
+                         "en español sencillo y máximo 4 líneas, usando solo el análisis dado. "
+                         "No inventes cifras ni consejos, y no garantices la cosecha."}],
+        messages=[{"role": "user", "content": [{"text":
+            f"Pregunta: {pregunta}\n\nAnálisis:\n{analisis}"}]}],
+        inferenceConfig={"maxTokens": 300, "temperature": 0.2},
+    )
+    return respuesta["output"]["message"]["content"][0]["text"].strip()
+
+
+_pendiente = ""  
+
+def chat(mensaje, fase_nino=None, simular=None):
+    global _pendiente
+    pregunta = f"{_pendiente} {mensaje}".strip()
+    try:
+        datos = interpretar(pregunta)
+    except Exception as error:
+        print("Bedrock no disponible:", error)
+        return "[Sin conexión a Bedrock]\n\n" + chat_local(pregunta, fase_nino, simular)
+
+    municipio = datos["municipio"]
+    cultivo = datos["cultivo"]
+    if not municipio:
+        _pendiente = pregunta
+        return "¿De qué municipio de Morelos eres?"
+    if not cultivo and datos["aclaracion"]:
+        _pendiente = pregunta
+        return datos["aclaracion"]
+    _pendiente = ""
+
+    # "tomate verde" -> "tomate_verde"; si no hay datos del cultivo queda en None
+    clave = normalizar(cultivo).lower().replace(" ", "_") if cultivo else None
+    if clave not in REQ.index:
+        clave = None
+
+    analisis = analizar(municipio, clave, fase_nino, simular)
+    if datos["riego"]:
+        analisis += "\n\nOjo: este análisis solo considera la lluvia (temporal), no tu riego."
+    try:
+        return f"{redactar(pregunta, analisis)}\n\n----- DETALLE -----\n{analisis}"
+    except Exception as error:
+        print("No se pudo redactar con Bedrock:", error)
+        return analisis
